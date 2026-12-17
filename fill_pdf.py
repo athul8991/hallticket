@@ -64,7 +64,24 @@ REQUIRED_COLUMNS = (
 # an alias for "Class" so either header name works in the Excel sheet.
 OPTIONAL_COLUMNS = ("Class", "Call")
 
+ROMAN = {
+    1: "I",
+    2: "II",
+    3: "III",
+    4: "IV",
+    5: "V",
+    6: "VI",
+    7: "VII",
+    8: "VIII",
+    9: "IX",
+    10: "X",
+}
 
+
+def display_text(value: object) -> str:
+    """Text shown on the PDF; empty/missing values become 'NA'."""
+    text = clean_text(value)
+    return text if text else "NA"
 @dataclass(frozen=True)
 class FieldConfig:
     """Where one Excel value is written on the PDF page.
@@ -81,7 +98,7 @@ class FieldConfig:
     max_width: float
     font_size: float = 10.0
     min_font_size: float = 5.0
-
+   
 
 # ----------------------------------------------------------------------------
 # CENTRAL FIELD POSITION TABLE
@@ -96,18 +113,20 @@ class FieldConfig:
 # Change only this table if the template layout ever changes.
 # ----------------------------------------------------------------------------
 FIELDS: tuple[FieldConfig, ...] = (
-    FieldConfig("Name",                 372.0, 297.1, 187.0),
-    FieldConfig("School Name",          345.0, 276.9, 214.0),
-    FieldConfig("Hall Ticket No",       347.5, 256.8, 210.0),
-    FieldConfig("School Code",          342.0, 236.7, 217.0),
-    FieldConfig("Participation Category", 384.0, 172.0, 174.0),
-    FieldConfig("Category Code",        352.0, 151.9, 207.0),
-    FieldConfig("Group Code",           340.5, 131.8, 217.0),
+    # FieldConfig("Name",                 372.0, 297.1, 187.0),
+    # FieldConfig("Name",                 372.0, 294.1, 187.0),
+    FieldConfig("Name",                 380.0, 294.1, 187.0),
+    FieldConfig("School Name",          345.0, 273.9, 214.0),
+    FieldConfig("Hall Ticket No",       347.5, 253.8, 210.0),
+    FieldConfig("School Code",          342.0, 233.7, 217.0),
+    FieldConfig("Participation Category", 384.0, 169.0, 174.0),
+    FieldConfig("Category Code",        352.0, 148.9, 207.0),
+    FieldConfig("Group Code",           340.5, 128.8, 217.0),
     # Measured from the supplied reference front.pdf: dotted line origin
     # (top-left) y = 316.4, first dot x = 310.5, last dot x = 561.1.
-    FieldConfig("Class",                311.0, 111.6, 247.0),
-    FieldConfig("In-charge Name",       323.5,  69.5,  77.0),
-    FieldConfig("Organiser Name",       492.0,  69.5,  93.0),
+    FieldConfig("Class",                311.0, 107.6, 247.0),
+    FieldConfig("In-charge Name",       323.5,  66.5,  77.0),
+    FieldConfig("Organiser Name",       492.0,  66.5,  93.0),
 )
 
 # Font selection: Arial Bold is required for the hall-ticket values.  Other
@@ -371,7 +390,7 @@ def load_students(excel_path: str | os.PathLike) -> list[dict[str, object]]:
         record: dict[str, object] = {"_row": excel_row}
         for name in (*REQUIRED_COLUMNS, *OPTIONAL_COLUMNS):
             actual = resolved.get(name)
-            record[name] = clean_text(row[actual]) if actual is not None else ""
+            record[name] = clean_text(row[actual]) if actual is not None else "NA"
         # Treat a "Call" column as an alias for the extra "Class" row.
         if not record["Class"] and record["Call"]:
             record["Class"] = record["Call"]
@@ -414,7 +433,7 @@ def validate_records(
 
     return valid, errors
 
-
+# inch_name = input('enter a incharge name : ')
 # ============================================================================
 # PDF OVERLAY AND MERGING
 # ============================================================================
@@ -452,9 +471,26 @@ def create_overlay(
     pdf = canvas.Canvas(
         buffer, pagesize=(page_width, page_height), pageCompression=1
     )
+    class_num = int(record.get('Class'))
+    if 1<= class_num <=3:
+        record['Group Code'] = str('GRP - 1')
+        record['Class'] = ROMAN[class_num]
+    elif 4<= class_num <=6:
+        record['Group Code'] = str('GRP - 2')
+        record['Class'] = ROMAN[class_num]
+    elif 7<= class_num <=8:
+        record['Group Code'] = str ('GRP - 3')
+        record['Class'] = ROMAN[class_num]
+    elif 9<= class_num <=10:
+        record['Group Code'] = str('GRP - 4')
+        record['Class'] = ROMAN[class_num]
+    else :
+        record['Group Code'] = str('NA')
+        record["Class"] = str('NA')
 
     for config in FIELDS:
         text = clean_text(record.get(config.column))
+        # print(config)
         if not text:
             continue
 
@@ -495,8 +531,9 @@ def generate_ticket(
         writer.append(str(back_pdf_path))
 
     ticket_no = safe_filename(record.get("Hall Ticket No"), "STUDENT")
+    school_name = safe_filename(record.get("School Name"))
     student_name = safe_filename(record.get("Name"))
-    filename = f"{ticket_no}_{student_name}.pdf"
+    filename = f"{ticket_no}_{student_name}_{school_name}.pdf"
     output_path = unique_path(output_dir / filename)
 
     try:
@@ -518,12 +555,23 @@ def generate_all(
     output_dir: str | os.PathLike,
     progress: ProgressCallback = None,
     back_pdf: str | os.PathLike | None = None,
+    incharge_name: str | None = None,
+    organiser_name: str | None = None,
 ) -> Summary:
     """Generate a ticket for every valid student row."""
     page_width, page_height = load_template(pdf_path)
     back_path = resolve_back_pdf(back_pdf)
     records = load_students(excel_path)
     valid, errors = validate_records(records)
+
+    # GUI/CLI can override these common fields for all tickets.
+    incharge_override = clean_text(incharge_name)
+    organiser_override = clean_text(organiser_name)
+    for record in valid:
+        if incharge_override:
+            record["In-charge Name"] = incharge_override
+        if organiser_override:
+            record["Organiser Name"] = organiser_override
 
     output = Path(output_dir)
     try:
@@ -600,8 +648,15 @@ def run_cli(args: argparse.Namespace) -> int:
                 return 2
             output = Path(args.output)
             output.mkdir(parents=True, exist_ok=True)
+            record = valid[0]
+            incharge_override = clean_text(args.incharge)
+            organiser_override = clean_text(args.organiser)
+            if incharge_override:
+                record["In-charge Name"] = incharge_override
+            if organiser_override:
+                record["Organiser Name"] = organiser_override
             path = generate_ticket(
-                valid[0],
+                record,
                 args.pdf,
                 output,
                 page_width,
@@ -619,6 +674,8 @@ def run_cli(args: argparse.Namespace) -> int:
             args.output,
             progress=report,
             back_pdf=args.back,
+            incharge_name=args.incharge,
+            organiser_name=args.organiser,
         )
         print_summary(summary)
         return 1 if summary.errors else 0
@@ -656,19 +713,20 @@ class HallTicketApp:
         main = ttk.Frame(root, padding=12)
         main.pack(fill=tk.BOTH, expand=True)
 
+        # Template/back PDFs are fixed defaults; only data and names are shown.
         self.template_var = tk.StringVar(value=str(defaults.pdf))
         self.back_var = tk.StringVar(value=str(defaults.back))
         self.excel_var = tk.StringVar(value=str(defaults.excel))
         self.output_var = tk.StringVar(value=str(defaults.output))
+        self.incharge_var = tk.StringVar(value=str(getattr(defaults, "incharge", "")))
+        self.organiser_var = tk.StringVar(value=str(getattr(defaults, "organiser", "")))
 
-        self._path_row(main, "PDF Template:", self.template_var,
-                       self._browse_pdf, 0)
-        self._path_row(main, "Back Page PDF:", self.back_var,
-                       self._browse_back, 1)
         self._path_row(main, "Excel File:", self.excel_var,
-                       self._browse_excel, 2)
+                       self._browse_excel, 0)
         self._path_row(main, "Output Folder:", self.output_var,
-                       self._browse_output, 3)
+                       self._browse_output, 1)
+        self._text_row(main, "In-charge Name:", self.incharge_var, 2)
+        self._text_row(main, "Organiser Name:", self.organiser_var, 3)
 
         actions = ttk.Frame(main)
         actions.grid(row=4, column=0, columnspan=3, pady=(6, 4), sticky="ew")
@@ -716,6 +774,14 @@ class HallTicketApp:
         )
         self.ttk.Button(parent, text="Browse...", command=command).grid(
             row=row, column=2, pady=3
+        )
+
+    def _text_row(self, parent, label: str, variable, row: int) -> None:
+        self.ttk.Label(parent, text=label).grid(
+            row=row, column=0, sticky="w", pady=3
+        )
+        self.ttk.Entry(parent, textvariable=variable).grid(
+            row=row, column=1, sticky="ew", padx=(6, 6), pady=3
         )
 
     def _write(self, message: str) -> None:
@@ -798,6 +864,8 @@ class HallTicketApp:
                     self.output_var.get().strip(),
                     progress=report,
                     back_pdf=self.back_var.get().strip(),
+                    incharge_name=self.incharge_var.get().strip(),
+                    organiser_name=self.organiser_var.get().strip(),
                 )
                 self.queue.put(("done", summary, generated[0], errors[0]))
             except Exception as exc:
@@ -900,6 +968,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output", default=str(DEFAULT_OUTPUT),
         help="Folder for generated tickets (default: output)",
+    )
+    parser.add_argument(
+        "--incharge", default="",
+        help="Override the In-charge Name field for every generated ticket.",
+    )
+    parser.add_argument(
+        "--organiser", default="",
+        help="Override the Organiser Name field for every generated ticket.",
     )
     parser.add_argument(
         "--gui", action="store_true", help="Open the Tkinter desktop window."
