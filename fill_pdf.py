@@ -759,11 +759,13 @@ def save_data(data):
 def generate_ht_no (cat,no):
     year = datetime.now().year
     if no<=9:
-        return f'{cat}{year}00{no}'
+        return f'{cat}{year}000{no}'
     elif no<=99:
-        return f'{cat}{year}0{no}'
+        return f'{cat}{year}00{no}'
     elif no<=999:
-       return f'{cat}{year}{no}'
+       return f'{cat}{year}0{no}'
+    elif no<=9999:
+        return f'{cat}{year}{no}'
     else :
         return 'xx'
 # hw_code = 
@@ -1119,7 +1121,7 @@ class HallTicketApp:
         self.queue: queue.Queue = queue.Queue()
         self.running = False
 
-        root.title("UHSAF Hall Ticket Generator")
+        root.title("UHSAF Hall Ticket Generator Jessin")
         root.geometry("760x520")
         root.minsize(680, 460)
 
