@@ -27,11 +27,11 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import pandas as pd
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
-
+from datetime import date, datetime
 
 # ============================================================================
 # CONFIGURATION
@@ -39,13 +39,33 @@ from reportlab.pdfgen import canvas
 
 BASE_DIR = Path(__file__).resolve().parent
 
-# front_reference.pdf is the newer design supplied as a reference; it adds a
-# "Class" row.  The original front.pdf is left untouched and can still be
-# selected via --pdf / the GUI.
-DEFAULT_PDF = BASE_DIR / "front_reference.pdf"
-DEFAULT_BACK = BASE_DIR / "back.pdf"
+# Copies of the final A4 templates supplied by the user.  Each is already a
+# full two-panel portrait sheet: page 1 holds two ticket panels, page 2 holds
+# the matching back instructions.  The originals are left untouched.
+DEFAULT_PDF = BASE_DIR / "front_template.pdf"
+DEFAULT_BACK = BASE_DIR / "back_template.pdf"
 DEFAULT_EXCEL = BASE_DIR / "data.xlsx"
 DEFAULT_OUTPUT = BASE_DIR / "output"
+
+# The pair templates are the final A4 sheets, used directly as backgrounds.
+DEFAULT_PAIR_FRONT = DEFAULT_PDF
+DEFAULT_PAIR_BACK = DEFAULT_BACK
+
+# Legacy one-student-per-PDF mode uses the original single-panel templates.
+SINGLE_PDF = BASE_DIR / "front_single.pdf"
+SINGLE_BACK = BASE_DIR / "back_single.pdf"
+
+# Date shown by default in the GUI/CLI and used as the PDF date format.
+DATE_FORMAT = "%d-%m-%Y"
+
+# Organiser is fixed in code; it is never requested in the GUI or CLI.
+ORGANISER_NAME = "JESSIN JS"
+
+
+def today_text() -> str:
+    """Return today's date in the format printed on the hall ticket."""
+    return date.today().strftime(DATE_FORMAT)
+
 
 # Excel column names that must be present (order is used for error messages).
 REQUIRED_COLUMNS = (
@@ -57,12 +77,12 @@ REQUIRED_COLUMNS = (
     "Category Code",
     "Group Code",
     "In-charge Name",
-    "Organiser Name",
 )
 
-# Optional extra row in the newer reference template.  "Call" is accepted as
-# an alias for "Class" so either header name works in the Excel sheet.
-OPTIONAL_COLUMNS = ("Class", "Call")
+# Optional extra rows in the newer reference template.  "Call" is accepted as
+# an alias for "Class" so either header name works in the Excel sheet.  A Date
+# column, when present, is only a fallback for callers that do not pass a date.
+OPTIONAL_COLUMNS = ("Class", "Call", "Date")
 
 ROMAN = {
     1: "I",
@@ -82,6 +102,8 @@ def display_text(value: object) -> str:
     """Text shown on the PDF; empty/missing values become 'NA'."""
     text = clean_text(value)
     return text if text else "NA"
+
+
 @dataclass(frozen=True)
 class FieldConfig:
     """Where one Excel value is written on the PDF page.
@@ -103,30 +125,27 @@ class FieldConfig:
 # ----------------------------------------------------------------------------
 # CENTRAL FIELD POSITION TABLE
 #
-# These values were measured directly from the supplied front.pdf
-# (page size 595.2 x 420.96 pt).  The template places a colon followed by a
-# dotted line for each value; ``x`` starts immediately after the colon and
-# ``max_width`` ends just before the last dot.  Y values are the PDF text
-# baselines shifted 7 pt upward (reportlab_y = page_height - origin_y + 7)
-# so the typed value sits clearly above its dotted line.
+# Measured from the final A4 templates supplied by the user.  Unlike the old
+# single-panel design, every value field in the new design starts at its own
+# dotted line around x = 375-380 pt (a uniform left alignment), so the old
+# per-field x offsets (340, 311, ...) leave the text far to the left of the
+# blank.  ``x`` is just before the first dot and ``max_width`` ends before the
+# last dot.  ``y`` keeps the text baseline just above the dotted line.
 #
 # Change only this table if the template layout ever changes.
 # ----------------------------------------------------------------------------
 FIELDS: tuple[FieldConfig, ...] = (
-    # FieldConfig("Name",                 372.0, 297.1, 187.0),
-    # FieldConfig("Name",                 372.0, 294.1, 187.0),
-    FieldConfig("Name",                 380.0, 294.1, 187.0),
-    FieldConfig("School Name",          345.0, 273.9, 214.0),
-    FieldConfig("Hall Ticket No",       347.5, 253.8, 210.0),
-    FieldConfig("School Code",          342.0, 233.7, 217.0),
-    FieldConfig("Participation Category", 384.0, 169.0, 174.0),
-    FieldConfig("Category Code",        352.0, 148.9, 207.0),
-    FieldConfig("Group Code",           340.5, 128.8, 217.0),
-    # Measured from the supplied reference front.pdf: dotted line origin
-    # (top-left) y = 316.4, first dot x = 310.5, last dot x = 561.1.
-    FieldConfig("Class",                311.0, 107.6, 247.0),
-    FieldConfig("In-charge Name",       323.5,  66.5,  77.0),
-    FieldConfig("Organiser Name",       492.0,  66.5,  93.0),
+    FieldConfig("Name",                 377.5, 294.1, 180.0),
+    FieldConfig("School Name",          378.0, 273.9, 183.5),
+    FieldConfig("Hall Ticket No",       378.5, 253.8, 179.0),
+    FieldConfig("School Code",          378.5, 233.7, 179.0),
+    FieldConfig("Date",                 378.5, 213.1, 179.0),
+    FieldConfig("Participation Category", 379.0, 169.0, 178.5),
+    FieldConfig("Category Code",        378.5, 148.9, 179.0),
+    FieldConfig("Group Code",           376.5, 128.8, 166.0),
+    FieldConfig("Class",                376.5, 107.6, 166.0),
+    FieldConfig("In-charge Name",       318.5,  66.5,  95.0),
+    FieldConfig("Organiser Name",       487.5,  66.5,  80.0),
 )
 
 # Font selection: Arial Bold is required for the hall-ticket values.  Other
@@ -257,6 +276,156 @@ def register_font() -> str:
         pass
 
     return "Helvetica"
+
+
+def load_image_page_size(image_path: str | os.PathLike) -> tuple[float, float]:
+    """Return an image's size in PDF points, using its DPI when available."""
+    path = Path(image_path)
+    if not path.exists():
+        raise TemplateError(f"Image not found: {path}")
+    if not path.is_file():
+        raise TemplateError(f"Image is not a file: {path}")
+
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise TemplateError(
+            "Pillow is required to use JPG/PNG ticket sheets."
+        ) from exc
+
+    try:
+        with Image.open(path) as image:
+            width_px, height_px = image.size
+            dpi = image.info.get("dpi") or (300, 300)
+            dpi_x = float(dpi[0]) if dpi[0] else 300.0
+            dpi_y = float(dpi[1]) if dpi[1] else 300.0
+            if dpi_x <= 0 or dpi_y <= 0:
+                dpi_x = dpi_y = 300.0
+            return width_px * 72.0 / dpi_x, height_px * 72.0 / dpi_y
+    except Exception as exc:
+        raise TemplateError(
+            f"Could not read image '{path.name}': {exc}"
+        ) from exc
+
+
+def image_to_pdf(
+    image_path: str | os.PathLike, page_width: float, page_height: float
+) -> BytesIO:
+    """Render an image as a single PDF page of the requested size."""
+    buffer = BytesIO()
+    pdf = canvas.Canvas(
+        buffer, pagesize=(page_width, page_height), pageCompression=1
+    )
+    try:
+        pdf.drawImage(
+            str(image_path), 0, 0, width=page_width, height=page_height
+        )
+    except Exception as exc:
+        raise TemplateError(
+            f"Could not place image '{Path(image_path).name}' on a PDF page: {exc}"
+        ) from exc
+    pdf.save()
+    buffer.seek(0)
+    return buffer
+
+
+def template_dimensions(path: str | os.PathLike) -> tuple[float, float]:
+    """Return a template's (width, height) for either a PDF or an image."""
+    source = Path(path)
+    if source.suffix.lower() == ".pdf":
+        return load_template(source)
+    return load_image_page_size(source)
+
+
+def template_is_full_sheet(path: str | os.PathLike) -> bool:
+    """True when a template is already a full two-panel portrait sheet."""
+    width, height = template_dimensions(path)
+    return height > width
+
+
+def pair_sheet_dimensions(path: str | os.PathLike) -> tuple[float, float, float]:
+    """Return (sheet_width, sheet_height, panel_height) for a pair template."""
+    width, height = template_dimensions(path)
+    if height > width:
+        # Final A4 template: both panels are already on one page.
+        return width, height, height / 2.0
+    # Older single-panel template: two copies are stacked to make a sheet.
+    return width, height * 2.0, height
+
+
+def pair_sheet_background(
+    path: str | os.PathLike,
+    sheet_width: float,
+    sheet_height: float,
+    panel_height: float,
+) -> BytesIO:
+    """Build page 1 from the supplied front template."""
+    source = Path(path)
+    if source.suffix.lower() != ".pdf":
+        return image_to_pdf(source, sheet_width, sheet_height)
+
+    if template_is_full_sheet(source):
+        # Already a complete two-panel A4 page: use it unchanged.
+        writer = PdfWriter(clone_from=str(source))
+    else:
+        writer = PdfWriter()
+        sheet = writer.add_blank_page(width=sheet_width, height=sheet_height)
+        for y_offset in (panel_height, 0.0):
+            # merge_transformed_page applies the offset while merging.
+            # add_transformation() + merge_page() silently loses the first
+            # copy in pypdf 7.x when both come from the same source file.
+            source_writer = PdfWriter(clone_from=str(source))
+            sheet.merge_transformed_page(
+                source_writer.pages[0],
+                Transformation().translate(0, y_offset),
+                over=True,
+                expand=False,
+            )
+
+    buffer = BytesIO()
+    writer.write(buffer)
+    buffer.seek(0)
+    return buffer
+
+
+def add_back_sheet(
+    writer: PdfWriter,
+    back_path: str | os.PathLike | None,
+    sheet_width: float,
+    sheet_height: float,
+    panel_height: float,
+) -> None:
+    """Append page 2 from the supplied back template."""
+    if back_path is None or not str(back_path).strip():
+        return
+
+    source = Path(back_path)
+    if not source.exists():
+        if source == DEFAULT_PAIR_BACK:
+            return
+        raise TemplateError(f"Back template not found: {source}")
+    if not source.is_file():
+        raise TemplateError(f"Back template is not a file: {source}")
+
+    if source.suffix.lower() != ".pdf":
+        back_pdf = image_to_pdf(source, sheet_width, sheet_height)
+        writer.add_page(PdfReader(back_pdf).pages[0])
+        return
+
+    if template_is_full_sheet(source):
+        source_writer = PdfWriter(clone_from=str(source))
+        writer.add_page(source_writer.pages[0])
+        return
+
+    sheet = writer.add_blank_page(width=sheet_width, height=sheet_height)
+    for y_offset in (panel_height, 0.0):
+        source_writer = PdfWriter(clone_from=str(source))
+        sheet.merge_transformed_page(
+            source_writer.pages[0],
+            Transformation().translate(0, y_offset),
+            over=True,
+            expand=False,
+        )
 
 
 # ============================================================================
@@ -463,7 +632,11 @@ def fit_text(text: str, config: FieldConfig) -> tuple[str, float]:
 
 
 def create_overlay(
-    record: dict[str, object], page_width: float, page_height: float
+    record: dict[str, object],
+    page_width: float,
+    page_height: float,
+    date_text: str | None = None,
+    y_offset: float = 0.0,
 ) -> BytesIO:
     """Build a one-page transparent PDF containing only the student values."""
     font = register_font()
@@ -471,29 +644,54 @@ def create_overlay(
     pdf = canvas.Canvas(
         buffer, pagesize=(page_width, page_height), pageCompression=1
     )
-    class_num = int(record.get('Class'))
-    if 1<= class_num <=3:
-        record['Group Code'] = str('GRP - 1')
-        record['Class'] = ROMAN[class_num]
-    elif 4<= class_num <=6:
-        record['Group Code'] = str('GRP - 2')
-        record['Class'] = ROMAN[class_num]
-    elif 7<= class_num <=8:
-        record['Group Code'] = str ('GRP - 3')
-        record['Class'] = ROMAN[class_num]
-    elif 9<= class_num <=10:
-        record['Group Code'] = str('GRP - 4')
-        record['Class'] = ROMAN[class_num]
-    else :
-        record['Group Code'] = str('NA')
-        record["Class"] = str('NA')
+    # The date is supplied by the GUI/CLI; PDF generation never reads the
+    # system clock for this field.  An empty value is rendered as "NA" below.
+    if date_text is not None:
+        record["Date"] = clean_text(date_text)
 
+    # Organiser name is hardcoded in the application, not read from Excel,
+    # the GUI, or command-line arguments.
+    record["Organiser Name"] = ORGANISER_NAME
+
+    class_value = clean_text(record.get("Class"))
+    if class_value:
+        try:
+            class_num = int(float(class_value))
+        except ValueError:
+            class_num = None
+            
+        if class_num in ROMAN:
+            record["Class"] = ROMAN[class_num]
+            if 1 <= class_num <= 3:
+                cat_gp_code = generate_category_code(category=record['Participation Category'],cl_no=1)
+                # print(cat_gp_code)
+                record["Group Code"] = cat_gp_code.get('gp_code')
+                record['Category Code'] = cat_gp_code.get('cat_code')
+                record['Hall Ticket No'] = cat_gp_code.get('htNo')
+                
+                # record[]
+            elif 4 <= class_num <= 6:
+                cat_gp_code = generate_category_code(category=record['Participation Category'],cl_no=2)
+                # print(cat_gp_code)
+                record["Group Code"] = cat_gp_code.get('gp_code')
+                record['Category Code'] = cat_gp_code.get('cat_code')
+                record['Hall Ticket No'] = cat_gp_code.get('htNo')
+            elif 7 <= class_num <= 8:
+                cat_gp_code = generate_category_code(category=record['Participation Category'],cl_no=3)
+                # print(cat_gp_code)
+                record["Group Code"] = cat_gp_code.get('gp_code')
+                record['Category Code'] = cat_gp_code.get('cat_code')
+                record['Hall Ticket No'] = cat_gp_code.get('htNo')
+            elif 9 <= class_num <= 10:
+                cat_gp_code = generate_category_code(category=record['Participation Category'],cl_no=4)
+                # print(cat_gp_code)
+                record["Group Code"] = cat_gp_code.get('gp_code')
+                record['Category Code'] = cat_gp_code.get('cat_code')
+                record['Hall Ticket No'] = cat_gp_code.get('htNo')
+        else:
+            record["Class"] = class_value
     for config in FIELDS:
-        text = clean_text(record.get(config.column))
-        # print(config)
-        if not text:
-            continue
-
+        text = display_text(record.get(config.column))
         text, size = fit_text(text, config)
         if not text:
             continue
@@ -502,11 +700,104 @@ def create_overlay(
         # printed just above it.  No background patch is needed.
         pdf.setFillColorRGB(0, 0, 0)
         pdf.setFont(font, size)
-        pdf.drawString(config.x, config.y, text)
+        pdf.drawString(config.x, config.y + y_offset, text)
 
     pdf.save()
     buffer.seek(0)
     return buffer
+
+
+def open_data(cat):
+    """Read/update the hall-ticket counter file safely.
+
+    The file lives in the current working directory (same as before).  Blank
+    or malformed lines are ignored so a trailing newline does not break
+    generation.
+    """
+    data = {"AT": 0, "HW": 0, "EW": 0, "PT": 0}
+    data_path = Path("data.txt")
+    if data_path.exists():
+        with open(data_path, "r", encoding="utf-8") as file:
+            for line in file:
+                line = line.strip()
+                if not line or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip().upper()
+                value = value.strip()
+                if key in data:
+                    try:
+                        data[key] = int(value)
+                    except ValueError:
+                        data[key] = 0
+
+    match cat:
+        case "AT":
+            data["AT"] = data["AT"] + 1
+            ht_no = generate_ht_no("AT", data["AT"])
+        case "HW":
+            data["HW"] = data["HW"] + 1
+            ht_no = generate_ht_no("HW", data["HW"])
+        case "EW":
+            data["EW"] = data["EW"] + 1
+            ht_no = generate_ht_no("EW", data["EW"])
+        case "PT":
+            data["PT"] = data["PT"] + 1
+            ht_no = generate_ht_no("PT", data["PT"])
+        case _:
+            ht_no = "NA"
+
+    save_data(data=data)
+    return ht_no
+
+
+def save_data(data):
+    with open("data.txt", "w", encoding="utf-8") as file:
+        for key in ("AT", "HW", "EW", "PT"):
+            file.write(f"{key} = {int(data.get(key, 0))}\n")
+
+def generate_ht_no (cat,no):
+    year = datetime.now().year
+    if no<=9:
+        return f'{cat}{year}00{no}'
+    elif no<=99:
+        return f'{cat}{year}0{no}'
+    elif no<=999:
+       return f'{cat}{year}{no}'
+    else :
+        return 'xx'
+# hw_code = 
+def generate_category_code (category,cl_no):
+    match category:
+        case 'Drawing':
+            cat_code = 'AT26'
+            gp_code  =generate_group_code(clNo=cl_no,cat='AT')
+            htno = open_data(cat='AT') 
+            # print(f"file data : {file_data}")
+            return {'gp_code' : gp_code, 'cat_code' :cat_code,'htNo':htno}
+            
+        case 'Poetry' :
+            cat_code = 'PT26'
+            gp_code = generate_group_code(clNo=cl_no,cat='PT')
+            htno = open_data(cat='PT') 
+            # print(f"file data : {file_data}")
+            return {'gp_code' : gp_code, 'cat_code' :cat_code,'htNo':htno}
+        case 'Handwriting':
+            cat_code = 'HW26'
+            gp_code = generate_group_code(clNo=cl_no,cat='HW')
+            htno = open_data(cat='HW') 
+            # print(f"file data : {file_data}")
+            return {'gp_code' : gp_code, 'cat_code':cat_code,'htNo':htno}
+        case 'Essay Writing' :
+            cat_code = 'EW26'
+            gp_code = generate_group_code(clNo=cl_no,cat='EW')
+            htno = open_data(cat='EW') 
+            # print(f"file data : {file_data}")
+            return {'gp_code' :gp_code, 'cat_code':cat_code,'htNo':htno}
+
+def generate_group_code (clNo,cat):
+        return str(cat)+'26G'+str(clNo)
+# def generate_hall_ticket (cat):
 
 
 def generate_ticket(
@@ -516,9 +807,10 @@ def generate_ticket(
     page_width: float,
     page_height: float,
     back_pdf_path: str | os.PathLike | None = None,
+    date_text: str | None = None,
 ) -> Path:
     """Create one merged hall ticket PDF and return its path."""
-    overlay = create_overlay(record, page_width, page_height)
+    overlay = create_overlay(record, page_width, page_height, date_text=date_text)
 
     # clone_from copies every page, image, logo and background from the
     # original file.  This is the pypdf 7.x compatible replacement for the
@@ -545,6 +837,63 @@ def generate_ticket(
     return output_path
 
 
+def _pair_filename(records: list[dict[str, object]]) -> str:
+    """Build a readable filename for a two-student sheet."""
+    parts: list[str] = []
+    for record in records:
+        parts.append(safe_filename(record.get("Hall Ticket No"), "STUDENT"))
+        parts.append(safe_filename(record.get("Name")))
+    return "_".join(parts)[:180] + ".pdf"
+
+
+def generate_pair_ticket(
+    records: list[dict[str, object]],
+    front_template: str | os.PathLike,
+    back_template: str | os.PathLike | None,
+    output_dir: Path,
+    date_text: str | None = None,
+) -> Path:
+    """Create one A4 PDF: two students on page 1 and the back side on page 2."""
+    if not records or len(records) > 2:
+        raise GenerationError("A two-person ticket needs one or two students.")
+
+    sheet_width, sheet_height, panel_height = pair_sheet_dimensions(front_template)
+    front_pdf = pair_sheet_background(
+        front_template, sheet_width, sheet_height, panel_height
+    )
+    writer = PdfWriter()
+    writer.add_page(PdfReader(front_pdf).pages[0])
+
+    # Top panel first, bottom panel second.
+    for index, record in enumerate(records):
+        y_offset = panel_height if index == 0 else 0.0
+        overlay = create_overlay(
+            record,
+            sheet_width,
+            sheet_height,
+            date_text=date_text,
+            y_offset=y_offset,
+        )
+        writer.pages[0].merge_page(
+            PdfReader(overlay).pages[0], over=True, expand=False
+        )
+
+    add_back_sheet(
+        writer, back_template, sheet_width, sheet_height, panel_height
+    )
+
+    output_path = unique_path(output_dir / _pair_filename(records))
+    try:
+        with open(output_path, "wb") as handle:
+            writer.write(handle)
+    except Exception as exc:
+        raise GenerationError(
+            f"Could not save '{output_path.name}': {exc}"
+        ) from exc
+
+    return output_path
+
+
 # ============================================================================
 # BATCH GENERATION
 # ============================================================================
@@ -556,22 +905,23 @@ def generate_all(
     progress: ProgressCallback = None,
     back_pdf: str | os.PathLike | None = None,
     incharge_name: str | None = None,
-    organiser_name: str | None = None,
+    date_text: str | None = None,
+    single: bool = False,
+    pair_front: str | os.PathLike = DEFAULT_PAIR_FRONT,
+    pair_back: str | os.PathLike | None = DEFAULT_PAIR_BACK,
 ) -> Summary:
-    """Generate a ticket for every valid student row."""
-    page_width, page_height = load_template(pdf_path)
-    back_path = resolve_back_pdf(back_pdf)
+    """Generate tickets: two students per A4 page by default, or one per PDF."""
     records = load_students(excel_path)
     valid, errors = validate_records(records)
 
     # GUI/CLI can override these common fields for all tickets.
     incharge_override = clean_text(incharge_name)
-    organiser_override = clean_text(organiser_name)
+    date_override = clean_text(date_text) if date_text is not None else None
     for record in valid:
         if incharge_override:
             record["In-charge Name"] = incharge_override
-        if organiser_override:
-            record["Organiser Name"] = organiser_override
+        if date_override is not None:
+            record["Date"] = date_override
 
     output = Path(output_dir)
     try:
@@ -582,27 +932,69 @@ def generate_all(
         ) from exc
 
     summary = Summary(total=len(records), eligible=len(valid), errors=errors)
-    count = len(valid)
 
-    for index, record in enumerate(valid, start=1):
+    if single:
+        # The pair templates are full A4 sheets with two panels already,
+        # so single-ticket mode must use the original single-panel templates.
+        single_front = SINGLE_PDF if Path(pdf_path) == DEFAULT_PDF else pdf_path
+        single_back = SINGLE_BACK if Path(back_pdf or "") == DEFAULT_BACK else back_pdf
+        page_width, page_height = load_template(single_front)
+        back_path = resolve_back_pdf(single_back)
+        count = len(valid)
+
+        for index, record in enumerate(valid, start=1):
+            try:
+                path = generate_ticket(
+                    record,
+                    single_front,
+                    output,
+                    page_width,
+                    page_height,
+                    back_pdf_path=back_path,
+                    date_text=date_text,
+                )
+                summary.generated += 1
+                summary.files.append(path)
+                message = f"[{index}/{count}] Generated: {path.name}"
+                succeeded = True
+            except Exception as exc:
+                message = (
+                    f"[{index}/{count}] Row {record['_row']} "
+                    f"({record.get('Name')}): {exc}"
+                )
+                summary.errors.append(message)
+                succeeded = False
+
+            if progress:
+                progress(index, count, message, succeeded)
+
+        return summary
+
+    pairs = [valid[index:index + 2] for index in range(0, len(valid), 2)]
+    count = len(pairs)
+
+    for index, pair in enumerate(pairs, start=1):
         try:
-            path = generate_ticket(
-                record,
-                pdf_path,
+            path = generate_pair_ticket(
+                pair,
+                pair_front,
+                pair_back,
                 output,
-                page_width,
-                page_height,
-                back_pdf_path=back_path,
+                date_text=date_text,
             )
             summary.generated += 1
             summary.files.append(path)
-            message = f"[{index}/{count}] Generated: {path.name}"
+            message = (
+                f"[{index}/{count}] Generated: {path.name} "
+                f"({len(pair)} student(s))"
+            )
             succeeded = True
         except Exception as exc:
-            message = (
-                f"[{index}/{count}] Row {record['_row']} "
-                f"({record.get('Name')}): {exc}"
+            rows = ", ".join(str(record["_row"]) for record in pair)
+            names = ", ".join(
+                clean_text(record.get("Name")) for record in pair
             )
+            message = f"[{index}/{count}] Rows {rows} ({names}): {exc}"
             summary.errors.append(message)
             succeeded = False
 
@@ -637,8 +1029,6 @@ def run_cli(args: argparse.Namespace) -> int:
 
     try:
         if args.preview:
-            page_width, page_height = load_template(args.pdf)
-            back_path = resolve_back_pdf(args.back)
             records = load_students(args.excel)
             valid, errors = validate_records(records)
             if not valid:
@@ -648,21 +1038,41 @@ def run_cli(args: argparse.Namespace) -> int:
                 return 2
             output = Path(args.output)
             output.mkdir(parents=True, exist_ok=True)
-            record = valid[0]
+            preview_records = valid[:1] if args.single else valid[:2]
             incharge_override = clean_text(args.incharge)
-            organiser_override = clean_text(args.organiser)
-            if incharge_override:
-                record["In-charge Name"] = incharge_override
-            if organiser_override:
-                record["Organiser Name"] = organiser_override
-            path = generate_ticket(
-                record,
-                args.pdf,
-                output,
-                page_width,
-                page_height,
-                back_pdf_path=back_path,
-            )
+            date_override = clean_text(args.date)
+            for record in preview_records:
+                if incharge_override:
+                    record["In-charge Name"] = incharge_override
+                record["Date"] = date_override
+
+            if args.single:
+                single_front = (
+                    SINGLE_PDF if Path(args.pdf) == DEFAULT_PDF else args.pdf
+                )
+                single_back = (
+                    SINGLE_BACK if Path(args.back or "") == DEFAULT_BACK
+                    else args.back
+                )
+                page_width, page_height = load_template(single_front)
+                back_path = resolve_back_pdf(single_back)
+                path = generate_ticket(
+                    preview_records[0],
+                    single_front,
+                    output,
+                    page_width,
+                    page_height,
+                    back_pdf_path=back_path,
+                    date_text=date_override,
+                )
+            else:
+                path = generate_pair_ticket(
+                    preview_records,
+                    args.pair_front,
+                    args.pair_back,
+                    output,
+                    date_text=date_override,
+                )
             print(f"Preview ticket created: {path}")
             for error in errors:
                 print(f"  - {error}", file=sys.stderr)
@@ -675,7 +1085,10 @@ def run_cli(args: argparse.Namespace) -> int:
             progress=report,
             back_pdf=args.back,
             incharge_name=args.incharge,
-            organiser_name=args.organiser,
+            date_text=args.date,
+            single=args.single,
+            pair_front=args.pair_front,
+            pair_back=args.pair_back,
         )
         print_summary(summary)
         return 1 if summary.errors else 0
@@ -706,7 +1119,7 @@ class HallTicketApp:
         self.queue: queue.Queue = queue.Queue()
         self.running = False
 
-        root.title("Automated Hall Ticket Generator")
+        root.title("UHSAF Hall Ticket Generator")
         root.geometry("760x520")
         root.minsize(680, 460)
 
@@ -719,14 +1132,23 @@ class HallTicketApp:
         self.excel_var = tk.StringVar(value=str(defaults.excel))
         self.output_var = tk.StringVar(value=str(defaults.output))
         self.incharge_var = tk.StringVar(value=str(getattr(defaults, "incharge", "")))
-        self.organiser_var = tk.StringVar(value=str(getattr(defaults, "organiser", "")))
+        self.date_var = tk.StringVar(
+            value=str(getattr(defaults, "date", None) or today_text())
+        )
+        # Hidden fixed sheet images; the GUI layout stays unchanged.
+        self.pair_front_var = tk.StringVar(
+            value=str(getattr(defaults, "pair_front", DEFAULT_PAIR_FRONT))
+        )
+        self.pair_back_var = tk.StringVar(
+            value=str(getattr(defaults, "pair_back", DEFAULT_PAIR_BACK))
+        )
 
         self._path_row(main, "Excel File:", self.excel_var,
                        self._browse_excel, 0)
         self._path_row(main, "Output Folder:", self.output_var,
                        self._browse_output, 1)
         self._text_row(main, "In-charge Name:", self.incharge_var, 2)
-        self._text_row(main, "Organiser Name:", self.organiser_var, 3)
+        self._text_row(main, "Date:", self.date_var, 3)
 
         actions = ttk.Frame(main)
         actions.grid(row=4, column=0, columnspan=3, pady=(6, 4), sticky="ew")
@@ -865,7 +1287,10 @@ class HallTicketApp:
                     progress=report,
                     back_pdf=self.back_var.get().strip(),
                     incharge_name=self.incharge_var.get().strip(),
-                    organiser_name=self.organiser_var.get().strip(),
+                    date_text=self.date_var.get().strip(),
+                    single=False,
+                    pair_front=self.pair_front_var.get().strip(),
+                    pair_back=self.pair_back_var.get().strip(),
                 )
                 self.queue.put(("done", summary, generated[0], errors[0]))
             except Exception as exc:
@@ -950,16 +1375,18 @@ def run_gui(defaults: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate individual hall tickets from an Excel file "
-                    "and the original front.pdf template."
+        description="Generate hall-ticket sheets from an Excel file, with "
+                    "two students on page 1 and the back side on page 2."
     )
     parser.add_argument(
-        "--pdf", default=str(DEFAULT_PDF), help="PDF template (default: front.pdf)"
+        "--pdf", default=str(DEFAULT_PDF),
+        help="Front PDF template, already a two-panel A4 sheet "
+             "(default: front_template.pdf)",
     )
     parser.add_argument(
         "--back", default=str(DEFAULT_BACK),
-        help="Static back-page PDF appended to every ticket "
-             "(default: back.pdf if present; pass an empty string to disable)",
+        help="Back PDF template, already a two-panel A4 sheet "
+             "(default: back_template.pdf; pass an empty string to disable)",
     )
     parser.add_argument(
         "--excel", default=str(DEFAULT_EXCEL),
@@ -974,15 +1401,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override the In-charge Name field for every generated ticket.",
     )
     parser.add_argument(
-        "--organiser", default="",
-        help="Override the Organiser Name field for every generated ticket.",
+        "--date", default=today_text(),
+        help="Date printed on every ticket in DD-MM-YYYY format "
+             "(default: today's date).",
+    )
+    parser.add_argument(
+        "--single", action="store_true",
+        help="Use one student per PDF with the original single-panel templates.",
+    )
+    parser.add_argument(
+        "--pair-front", default=str(DEFAULT_PAIR_FRONT),
+        help="Front A4 sheet containing two ticket panels "
+             "(default: front_template.pdf).",
+    )
+    parser.add_argument(
+        "--pair-back", default=str(DEFAULT_PAIR_BACK),
+        help="Back A4 sheet appended as page 2 (default: back_template.pdf; "
+             "pass an empty string to disable).",
     )
     parser.add_argument(
         "--gui", action="store_true", help="Open the Tkinter desktop window."
     )
     parser.add_argument(
         "--preview", action="store_true",
-        help="Generate one ticket for the first valid student only.",
+        help="Generate one sheet for the first two valid students only.",
     )
     return parser
 
